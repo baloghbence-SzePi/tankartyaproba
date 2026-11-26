@@ -1,0 +1,859 @@
+Elkészítettem a teljes, felhőalapú **időközönkénti ismétléses (SRS) történelmi tanulókártya-rendszert**, amelyben már benne van a **150 tételes, magyar kerettantervi (érettségi) évszámsor** az ókortól napjainkig, valamint a **Google Apps Script** adatbázis-kezelő kódja.
+
+### Hogyan működik a rendszer?
+
+* **Eszközfüggetlen felhős szinkronizáció:** A diák beírja a nevét (és osztályát), mire a weboldal lekéri a Google Táblázatodból a korábbi haladását. Ha még új, akkor megkapja az első napi adagot (alapértelmezetten **15 új kártyát**), ha pedig visszatérő diák, pontosan az aznapra esedékes kártyáit kapja meg (plusz max. 10 új kártyát, ha van még tanulatlan).
+* **4 fokozatú ismétlési ütemezés:**
+1. **Nem tudtam** → **Másnap** (1 nap múlva) újra megjelenik.
+2. **Nehezen ment** → **3 nap múlva** tér vissza.
+3. **Jó volt** → **7 nap múlva** (későbbi jó válaszoknál 14–21 nap múlva) tér vissza.
+4. **Rögtön tudtam** → **30 nap (1 hónap) múlva** tér vissza.
+
+
+* **Tanári áttekintés a Google Táblázatban:** A szkript automatikusan két munkalapot kezel a táblázatodban:
+* **`Haladas` fül:** Diákonként elmenti a kártyák állapotát (mikor esedékes újra, hányszor tudta jól), valamint egy összesített statisztikát (*megtanult kártyák száma, utolsó aktivitás*), így tanárként egy pillantással látod, ki mennyit gyakorolt.
+
+
+
+---
+
+### 1. rész: Google Táblázat fogadó- és visszatöltő program (Google Apps Script)
+
+Nyiss egy új **Google Táblázatot** (pl. *Történelem Évszámok – SRS Tanulókártyák*), lépj a **Bővítmények → Apps Script** menüpontra, töröld a meglévő tartalmat, és illeszd be ezt a kódot:
+
+```javascript
+function getOrCreateSheet() {
+  var ss = SpreadsheetApp.getActiveSpreadsheet();
+  var sheet = ss.getSheetByName("Haladas");
+  if (!sheet) {
+    sheet = ss.getActiveSheet();
+    sheet.setName("Haladas");
+  }
+  if (sheet.getLastRow() === 0) {
+    sheet.appendRow([
+      "Diák azonosító (kisbetűs)",
+      "Megjelenített név / osztály",
+      "Utolsó gyakorlás",
+      "Legalább egyszer megtanult (db / 150)",
+      "Hosszú távra rögzült (+30 nap, db)",
+      "Összes ismétlés száma",
+      "Kártya állapotok (JSON)"
+    ]);
+    sheet.getRange(1, 1, 1, 7).setFontWeight("bold").setBackground("#f1f5f9");
+  }
+  return sheet;
+}
+
+// Diák korábbi haladásának lekérése név alapján
+function doGet(e) {
+  try {
+    var sheet = getOrCreateSheet();
+    var rawName = (e && e.parameter && e.parameter.name) ? e.parameter.name : "";
+    var key = rawName.trim().toLowerCase();
+
+    if (!key) {
+      return ContentService
+        .createTextOutput(JSON.stringify({ status: "error", message: "Hiányzó név" }))
+        .setMimeType(ContentService.MimeType.JSON);
+    }
+
+    var data = sheet.getDataRange().getValues();
+    for (var i = 1; i < data.length; i++) {
+      if (String(data[i][0]).trim().toLowerCase() === key) {
+        return ContentService
+          .createTextOutput(JSON.stringify({
+            status: "found",
+            displayName: data[i][1],
+            progress: data[i][6] ? JSON.parse(data[i][6]) : {}
+          }))
+          .setMimeType(ContentService.MimeType.JSON);
+      }
+    }
+
+    return ContentService
+      .createTextOutput(JSON.stringify({ status: "new", progress: {} }))
+      .setMimeType(ContentService.MimeType.JSON);
+  } catch (err) {
+    return ContentService
+      .createTextOutput(JSON.stringify({ status: "error", message: err.toString() }))
+      .setMimeType(ContentService.MimeType.JSON);
+  }
+}
+
+// Diák frissített haladásának mentése
+function doPost(e) {
+  try {
+    var sheet = getOrCreateSheet();
+    var payload = JSON.parse(e.postData.contents);
+    var displayName = (payload.name || "Névtelen").trim();
+    var key = displayName.toLowerCase();
+    var progressObj = payload.progress || {};
+    var stats = payload.stats || { learned: 0, mastered: 0, totalReviews: 0 };
+
+    var data = sheet.getDataRange().getValues();
+    var rowIndex = -1;
+    for (var i = 1; i < data.length; i++) {
+      if (String(data[i][0]).trim().toLowerCase() === key) {
+        rowIndex = i + 1;
+        break;
+      }
+    }
+
+    var rowValues = [
+      key,
+      displayName,
+      new Date(),
+      stats.learned,
+      stats.mastered,
+      stats.totalReviews,
+      JSON.stringify(progressObj)
+    ];
+
+    if (rowIndex > 0) {
+      sheet.getRange(rowIndex, 1, 1, 7).setValues([rowValues]);
+    } else {
+      sheet.appendRow(rowValues);
+    }
+
+    return ContentService
+      .createTextOutput(JSON.stringify({ status: "success" }))
+      .setMimeType(ContentService.MimeType.JSON);
+  } catch (err) {
+    return ContentService
+      .createTextOutput(JSON.stringify({ status: "error", message: err.toString() }))
+      .setMimeType(ContentService.MimeType.JSON);
+  }
+}
+
+```
+
+Ezután kattints az **Üzembe helyezés (Deploy) → Új üzembe helyezés → Webalkalmazás** lehetőségre → **Végrehajtás mint:** *Én (Me)* → **Ki férhet hozzá:** ***Bárki (Anyone)*** → másold ki a kapott `/exec` linket.
+
+---
+
+### 2. rész: A teljes, egyfájlos `index.html` (150 kerettantervi évszámmal)
+
+Illeszd be a kapott `/exec` linket a **`const GOOGLE_SCRIPT_URL = "";`** sor idézőjelei közé. A 150 évszám témakörökre bontva szerepel a kódban (a diák akár témakörre is szűrhet, vagy vegyes napi ismétlést is indíthat).
+
+```html
+<!DOCTYPE html>
+<html lang="hu">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Történelem Évszámok – Okos Tanulókártyák (150 tétel)</title>
+  <script src="https://cdn.tailwindcss.com"></script>
+  <style>
+    .perspective { perspective: 1200px; }
+    .flip-inner {
+      position: relative;
+      width: 100%;
+      height: 100%;
+      transition: transform 0.55s cubic-bezier(0.22, 1, 0.36, 1);
+      transform-style: preserve-3d;
+    }
+    .flip-inner.is-flipped { transform: rotateY(180deg); }
+    .flip-face {
+      position: absolute;
+      inset: 0;
+      backface-visibility: hidden;
+      -webkit-backface-visibility: hidden;
+    }
+    .flip-back { transform: rotateY(180deg); }
+  </style>
+</head>
+<body class="bg-slate-900 text-slate-100 min-h-screen flex flex-col">
+
+  <!-- FEJLÉC -->
+  <header class="bg-slate-800/95 border-b border-slate-700 shadow-md">
+    <div class="max-w-4xl mx-auto px-4 py-3.5 flex flex-wrap justify-between items-center gap-3">
+      <div class="flex items-center gap-2.5">
+        <span class="text-2xl">🏛️</span>
+        <div>
+          <h1 class="text-lg md:text-xl font-extrabold text-white tracking-tight">Történelem Évszámok – Tanulókártyák</h1>
+          <p class="text-xs text-slate-400">Kerettantervi törzsanyag · Időközönkénti ismétléses (SRS) rendszer</p>
+        </div>
+      </div>
+
+      <div id="user-badge" class="hidden flex items-center gap-3">
+        <span id="header-user-name" class="text-xs md:text-sm font-bold text-amber-300 bg-slate-900 px-3 py-1.5 rounded-xl border border-slate-700"></span>
+        <button onclick="location.reload()" class="text-xs text-slate-400 hover:text-white underline">Kilépés</button>
+      </div>
+    </div>
+  </header>
+
+  <main class="flex-1 max-w-4xl w-full mx-auto px-4 py-6">
+
+    <!-- 1. BELÉPÉS ÉS ADATBETÖLTÉS -->
+    <section id="login-section" class="bg-slate-800/90 border border-slate-700 rounded-3xl p-6 md:p-8 max-w-xl mx-auto shadow-xl">
+      <span class="text-xs font-bold uppercase tracking-widest text-amber-400">150 érettségi évszám</span>
+      <h2 class="text-2xl font-extrabold text-white mt-1 mb-3">Napi ismétlés indítása</h2>
+      <p class="text-sm text-slate-300 mb-5 leading-relaxed">
+        Add meg a <strong>teljes nevedet és osztályodat</strong> (mindig ugyanúgy írd be, hogy a rendszer betöltse a korábbi haladásodat!).
+      </p>
+
+      <div class="grid grid-cols-2 sm:grid-cols-4 gap-2 mb-6 text-center text-xs">
+        <div class="bg-rose-950/60 border border-rose-800/70 p-2.5 rounded-xl">
+          <span class="font-bold text-rose-300 block">Nem tudtam</span>
+          <span class="text-slate-400">Másnap újra</span>
+        </div>
+        <div class="bg-amber-950/60 border border-amber-800/70 p-2.5 rounded-xl">
+          <span class="font-bold text-amber-300 block">Nehezen ment</span>
+          <span class="text-slate-400">3 nap múlva</span>
+        </div>
+        <div class="bg-sky-950/60 border border-sky-800/70 p-2.5 rounded-xl">
+          <span class="font-bold text-sky-300 block">Jó volt</span>
+          <span class="text-slate-400">7–14 nap múlva</span>
+        </div>
+        <div class="bg-emerald-950/60 border border-emerald-800/70 p-2.5 rounded-xl">
+          <span class="font-bold text-emerald-300 block">Rögtön tudtam</span>
+          <span class="text-slate-400">~1 hónap múlva</span>
+        </div>
+      </div>
+
+      <div class="mb-5">
+        <label for="student-name" class="block text-sm font-bold text-slate-200 mb-1.5">
+          Neved és osztályod: <span class="text-rose-400">*</span>
+        </label>
+        <input type="text" id="student-name" placeholder="Pl. Nagy Eszter 12.B"
+          class="w-full px-4 py-3 rounded-xl bg-slate-900 border border-slate-600 text-white placeholder-slate-500 focus:outline-none focus:ring-2 focus:ring-amber-400 text-base" />
+        <p id="login-error" class="text-rose-400 text-xs font-bold mt-1.5 hidden">Kérlek, add meg a nevedet!</p>
+      </div>
+
+      <button id="login-btn" onclick="loadStudentProgress()"
+        class="w-full py-3.5 px-6 rounded-2xl bg-gradient-to-r from-amber-500 to-orange-500 hover:from-amber-400 hover:to-orange-400 text-slate-950 font-black text-base shadow-lg transition cursor-pointer">
+        Haladás betöltése és gyakorlás →
+      </button>
+    </section>
+
+    <!-- 2. ÁTTEKINTŐ VEZÉRLŐPULT -->
+    <section id="dashboard-section" class="hidden space-y-6">
+      <div id="cloud-status-bar" class="rounded-xl px-4 py-3 border text-xs md:text-sm font-medium"></div>
+
+      <!-- Statisztikai kártyák -->
+      <div class="grid grid-cols-2 sm:grid-cols-4 gap-3">
+        <div class="bg-slate-800 border border-slate-700 rounded-2xl p-4 text-center">
+          <span class="text-xs text-slate-400 block">Mai esedékes</span>
+          <span id="stat-due" class="text-2xl md:text-3xl font-black text-amber-400 mt-1 block">0</span>
+        </div>
+        <div class="bg-slate-800 border border-slate-700 rounded-2xl p-4 text-center">
+          <span class="text-xs text-slate-400 block">Még nem látott</span>
+          <span id="stat-unseen" class="text-2xl md:text-3xl font-black text-sky-400 mt-1 block">150</span>
+        </div>
+        <div class="bg-slate-800 border border-slate-700 rounded-2xl p-4 text-center">
+          <span class="text-xs text-slate-400 block">Folyamatban</span>
+          <span id="stat-learning" class="text-2xl md:text-3xl font-black text-indigo-400 mt-1 block">0</span>
+        </div>
+        <div class="bg-slate-800 border border-slate-700 rounded-2xl p-4 text-center">
+          <span class="text-xs text-slate-400 block">Rögzült (+30 nap)</span>
+          <span id="stat-mastered" class="text-2xl md:text-3xl font-black text-emerald-400 mt-1 block">0</span>
+        </div>
+      </div>
+
+      <!-- Gyakorlás indítása doboz -->
+      <div class="bg-slate-800/95 border border-slate-700 rounded-3xl p-6 md:p-7 shadow-xl">
+        <h2 class="text-xl font-extrabold text-white mb-2">Mai tanulási adag összeállítása</h2>
+        <p class="text-sm text-slate-400 mb-5">
+          A rendszer automatikusan beteszi a mára esedékes ismétléseket, és kiegészíti új évszámokkal.
+        </p>
+
+        <div class="grid grid-cols-1 sm:grid-cols-2 gap-4 mb-6">
+          <div>
+            <label class="block text-xs font-bold uppercase tracking-wider text-slate-400 mb-1.5">Témakör szűrő</label>
+            <select id="topic-select" onchange="refreshDashboard()"
+              class="w-full px-3.5 py-2.5 rounded-xl bg-slate-900 border border-slate-600 text-sm text-white focus:outline-none focus:ring-2 focus:ring-amber-400">
+              <option value="ALL">Összes korszak (150 évszám)</option>
+              <option value="Ókor">1. Ókor (1–18)</option>
+              <option value="Középkor">2. Középkor (19–52)</option>
+              <option value="Kora újkor">3. Kora újkor (53–80)</option>
+              <option value="Újkor (19. század)">4. Újkor – 19. század (81–112)</option>
+              <option value="Jelenkor (20–21. század)">5. Jelenkor – 20–21. század (113–150)</option>
+            </select>
+          </div>
+
+          <div>
+            <label class="block text-xs font-bold uppercase tracking-wider text-slate-400 mb-1.5">Napi új kártyák száma</label>
+            <select id="new-limit-select" onchange="refreshDashboard()"
+              class="w-full px-3.5 py-2.5 rounded-xl bg-slate-900 border border-slate-600 text-sm text-white focus:outline-none focus:ring-2 focus:ring-amber-400">
+              <option value="10">Max. 10 új kártya / alkalom</option>
+              <option value="15" selected>Max. 15 új kártya / alkalom (ajánlott)</option>
+              <option value="25">Max. 25 új kártya / alkalom</option>
+              <option value="50">Max. 50 új kártya / alkalom</option>
+            </select>
+          </div>
+        </div>
+
+        <div class="flex flex-col sm:flex-row gap-3">
+          <button id="start-session-btn" onclick="startStudySession(false)"
+            class="flex-1 py-4 px-6 rounded-2xl bg-gradient-to-r from-emerald-500 to-teal-500 hover:from-emerald-400 hover:to-teal-400 text-slate-950 font-black text-base shadow-lg transition cursor-pointer">
+            ▶ Napi adag indítása (<span id="session-count-label">15</span> kártya)
+          </button>
+          <button onclick="startStudySession(true)"
+            class="py-4 px-5 rounded-2xl bg-slate-700 hover:bg-slate-600 text-slate-200 font-bold text-sm transition cursor-pointer">
+            🔀 Szabad gyakorlás (15 véletlen)
+          </button>
+        </div>
+      </div>
+
+      <!-- Kártyák állapota lista (lenyitható) -->
+      <details class="bg-slate-800/70 border border-slate-700 rounded-2xl p-4">
+        <summary class="text-sm font-bold text-slate-300 cursor-pointer">
+          📋 Összes évszám és következő ismétlési dátum megtekintése
+        </summary>
+        <div id="all-cards-table" class="mt-4 max-h-80 overflow-y-auto space-y-1.5 text-xs"></div>
+      </details>
+    </section>
+
+    <!-- 3. KÁRTYATANULÓ FELÜLET -->
+    <section id="study-section" class="hidden max-w-2xl mx-auto">
+      <div class="flex items-center justify-between text-xs text-slate-400 mb-3">
+        <button onclick="exitSession()" class="hover:text-white font-semibold">← Vissza az áttekintőhöz</button>
+        <span id="study-progress-text" class="font-bold text-amber-300">1 / 15 kártya</span>
+      </div>
+
+      <!-- Haladás sáv -->
+      <div class="w-full h-2 bg-slate-800 rounded-full overflow-hidden mb-6">
+        <div id="study-progress-bar" class="h-full bg-amber-400 transition-all duration-300" style="width: 0%"></div>
+      </div>
+
+      <!-- Kártya (kattintásra fordul) -->
+      <div class="perspective h-72 sm:h-80 mb-6 cursor-pointer" onclick="flipCard()">
+        <div id="card-inner" class="flip-inner">
+          
+          <!-- ELŐLAP: ÉVSZÁM -->
+          <div class="flip-face bg-gradient-to-br from-slate-800 to-slate-900 border-2 border-slate-600 rounded-3xl p-6 flex flex-col items-center justify-between shadow-2xl">
+            <div class="w-full flex justify-between items-center text-xs">
+              <span id="card-topic-front" class="px-2.5 py-1 rounded-full bg-slate-700/80 text-slate-300 font-semibold"></span>
+              <span id="card-status-front" class="text-slate-400 font-medium"></span>
+            </div>
+
+            <div class="text-center my-auto">
+              <span class="text-xs uppercase tracking-widest text-amber-400 font-bold block mb-2">Melyik esemény köthető ehhez?</span>
+              <div id="card-year" class="text-4xl sm:text-5xl font-black text-white tracking-tight"></div>
+            </div>
+
+            <span class="text-xs text-slate-400">👆 Kattints a kártyára (vagy nyomj Szóközt) a megfordításhoz</span>
+          </div>
+
+          <!-- HÁTLAP: MAGYARÁZAT -->
+          <div class="flip-face flip-back bg-gradient-to-br from-indigo-950 via-slate-900 to-slate-900 border-2 border-indigo-400/70 rounded-3xl p-6 sm:p-8 flex flex-col items-center justify-between shadow-2xl">
+            <div class="w-full flex justify-between items-center text-xs">
+              <span id="card-year-small" class="font-black text-amber-400 text-sm"></span>
+              <span id="card-topic-back" class="text-indigo-300 font-semibold"></span>
+            </div>
+
+            <div class="text-center my-auto px-2">
+              <p id="card-desc" class="text-lg sm:text-xl font-bold text-white leading-relaxed"></p>
+            </div>
+
+            <span class="text-xs text-indigo-300/80">Értékeld lent, mennyire ment!</span>
+          </div>
+
+        </div>
+      </div>
+
+      <!-- Értékelő gombok (csak megfordítás után jelennek meg) -->
+      <div id="flip-prompt-box" class="text-center">
+        <button onclick="flipCard()" class="w-full py-4 rounded-2xl bg-indigo-600 hover:bg-indigo-500 text-white font-extrabold text-base shadow-lg transition cursor-pointer">
+          🔄 Válasz megtekintése (Szóköz)
+        </button>
+      </div>
+
+      <div id="rating-buttons-box" class="hidden grid grid-cols-2 sm:grid-cols-4 gap-2.5">
+        <button onclick="rateCard(1)" class="py-3.5 px-2 rounded-2xl bg-rose-600 hover:bg-rose-500 text-white font-bold text-xs sm:text-sm shadow-md transition cursor-pointer">
+          <span class="block text-base font-black">1 · Nem tudtam</span>
+          <span class="block text-[11px] opacity-90">Holnap újra (1 nap)</span>
+        </button>
+        <button onclick="rateCard(2)" class="py-3.5 px-2 rounded-2xl bg-amber-600 hover:bg-amber-500 text-white font-bold text-xs sm:text-sm shadow-md transition cursor-pointer">
+          <span class="block text-base font-black">2 · Nehezen</span>
+          <span class="block text-[11px] opacity-90">3 nap múlva</span>
+        </button>
+        <button onclick="rateCard(3)" class="py-3.5 px-2 rounded-2xl bg-sky-600 hover:bg-sky-500 text-white font-bold text-xs sm:text-sm shadow-md transition cursor-pointer">
+          <span class="block text-base font-black">3 · Jó volt</span>
+          <span class="block text-[11px] opacity-90" id="btn3-hint">7 nap múlva</span>
+        </button>
+        <button onclick="rateCard(4)" class="py-3.5 px-2 rounded-2xl bg-emerald-600 hover:bg-emerald-500 text-white font-bold text-xs sm:text-sm shadow-md transition cursor-pointer">
+          <span class="block text-base font-black">4 · Rögtön</span>
+          <span class="block text-[11px] opacity-90">30 nap múlva</span>
+        </button>
+      </div>
+    </section>
+
+  </main>
+
+  <script>
+    // =========================================================================
+    // IDE ILLESZD BE A GOOGLE APPS SCRIPT WEBALKALMAZÁS URL-JÉT:
+    const GOOGLE_SCRIPT_URL = "https://script.google.com/macros/s/AKfycbz_Er1GDVeLwD8hBDwbvvrtfer5nwm5oj26kig1uVXhVTfbyRT7OLArUnwymipIEnMB/exec";
+    // =========================================================================
+
+    // 150 MAGYAR KERETTANTERVI (ÉRETTSÉGI) ÉVSZÁM AZ ÓKORTÓL NAPJAINKIG
+    const CARDS_DATA = [
+      // --- 1. ÓKOR (1–18) ---
+      { id: 1, topic: "Ókor", year: "Kr. e. 776", desc: "Az első feljegyzett ókori olümpiai játékok Görögországban (a görög időszámítás kezdete)." },
+      { id: 2, topic: "Ókor", year: "Kr. e. 753", desc: "Róma városának hagyomány szerinti alapítása (Romulus és Remus mondája)." },
+      { id: 3, topic: "Ókor", year: "Kr. e. 508", desc: "Kleiszthenész reformjai: az athéni demokrácia intézményrendszerének megszilárdítása." },
+      { id: 4, topic: "Ókor", year: "Kr. e. 490", desc: "A marathóni csata: az athéniak győzelme a támadó perzsa sereg felett." },
+      { id: 5, topic: "Ókor", year: "Kr. e. 480", desc: "A thermopülai és a szalamiszi csata a görög–perzsa háborúkban." },
+      { id: 6, topic: "Ókor", year: "Kr. e. 443–429", desc: "Periklész kora: az athéni demokrácia és kultúra virágkora." },
+      { id: 7, topic: "Ókor", year: "Kr. e. 431–404", desc: "A peloponnészoszi háború Athén és Spárta (valamint szövetségeseik) között." },
+      { id: 8, topic: "Ókor", year: "Kr. e. 336–323", desc: "Nagy Sándor (III. Alexandrosz) uralkodása és a hellenisztikus világbirodalom létrejötte." },
+      { id: 9, topic: "Ókor", year: "Kr. e. 264–146", desc: "A pun háborúk kora: Róma legyőzi Karthágót, és a Földközi-tenger urává válik." },
+      { id: 10, topic: "Ókor", year: "Kr. e. 44. március 15.", desc: "Julius Caesar meggyilkolása a római szenátusban." },
+      { id: 11, topic: "Ókor", year: "Kr. e. 31", desc: "Az actiumi tengeri csata: Octavianus győzelme Antonius és Kleopátra felett." },
+      { id: 12, topic: "Ókor", year: "Kr. e. 27 – Kr. u. 14", desc: "Augustus egyeduralma: a principátus (a Római Császárság) kialakulása." },
+      { id: 13, topic: "Ókor", year: "Kr. u. 313", desc: "A milánói rendelet: Nagy Konstantin (Constantinus) császár engedélyezi a keresztény vallás szabad gyakorlását." },
+      { id: 14, topic: "Ókor", year: "325", desc: "A niceai (nikaiai) egyetemes zsinat: az arianizmus elítélése és a keresztény hitelvek egységesítése." },
+      { id: 15, topic: "Ókor", year: "375", desc: "A hunok betörése Európába: a nagy népvándorlás kezdete." },
+      { id: 16, topic: "Ókor", year: "395", desc: "A Római Birodalom kettészakadása Nyugatrómai és Keletrómai Birodalomra." },
+      { id: 17, topic: "Ókor", year: "451", desc: "A catalaunumi csata: Attila hun király megállítása Galliában." },
+      { id: 18, topic: "Ókor", year: "476", desc: "A Nyugatrómai Birodalom bukása (Romulus Augustulus lemondatása), az ókor hagyományos vége." },
+
+      // --- 2. KÖZÉPKOR (19–52) ---
+      { id: 19, topic: "Középkor", year: "527–565", desc: "I. Justinianus bizánci császár uralkodása (a római jog összegyűjtése, Hagia Sophia)." },
+      { id: 20, topic: "Középkor", year: "622", desc: "Mohamed hidzsrája (Mekkából Medinába költözése): az iszlám időszámítás kezdete." },
+      { id: 21, topic: "Középkor", year: "732", desc: "A poitiers-i csata: Martell Károly frank majordomus megállítja az arab hódítást Nyugat-Európában." },
+      { id: 22, topic: "Középkor", year: "800", desc: "Nagy Károly frank király császárrá koronázása Rómában." },
+      { id: 23, topic: "Középkor", year: "843", desc: "A verduni szerződés: a Frank Birodalom három részre osztása." },
+      { id: 24, topic: "Középkor", year: "895", desc: "A magyar honfoglalás kezdete Árpád fejedelem vezetésével." },
+      { id: 25, topic: "Középkor", year: "907", desc: "A pozsonyi csata: a honfoglaló magyarok győzelme a keleti frank sereg felett." },
+      { id: 26, topic: "Középkor", year: "955", desc: "Az augsburgi csata: I. Ottó német király győzelme, a kalandozó hadjáratok vége nyugaton." },
+      { id: 27, topic: "Középkor", year: "962", desc: "I. Ottó császárrá koronázása: a Német-római Császárság megalapítása." },
+      { id: 28, topic: "Középkor", year: "972–997", desc: "Géza nagyfejedelem uralkodása: a nyugati kereszténység felvételének és az államszervezésnek a kezdete." },
+      { id: 29, topic: "Középkor", year: "1000 / 1001", desc: "Szent István királlyá koronázása: a keresztény Magyar Királyság megalapítása." },
+      { id: 30, topic: "Középkor", year: "1054", desc: "A nagy egyházszakadás (skizma): a római katolikus és az ortodox (görögkeleti) egyház szétválása." },
+      { id: 31, topic: "Középkor", year: "1077–1095", desc: "Szent László király uralkodása: az ország belső rendjének megszilárdítása és Horvátország megszerzése." },
+      { id: 32, topic: "Középkor", year: "1095–1116", desc: "Könyves Kálmán uralkodása (a boszorkányperek tilalma, Dalmácia megszerzése)." },
+      { id: 33, topic: "Középkor", year: "1096–1099", desc: "Az első keresztes hadjárat és Jeruzsálem elfoglalása." },
+      { id: 34, topic: "Középkor", year: "1122", desc: "A wormsi konkordátum: a pápa és a német-római császár közötti invesztitúraharc lezárása." },
+      { id: 35, topic: "Középkor", year: "1172–1196", desc: "III. Béla uralkodása: a királyi kancellária felállítása, az Árpád-kor gazdasági fénykora." },
+      { id: 36, topic: "Középkor", year: "1215", desc: "A Magna Carta Libertatum kiadása Angliában (Földnélküli János király jogkorlátozása)." },
+      { id: 37, topic: "Középkor", year: "1222", desc: "II. András Aranybullája: a királyi szerviensek (későbbi nemesség) jogainak rögzítése." },
+      { id: 38, topic: "Középkor", year: "1241–1242", desc: "A tatárjárás Magyarországon (1241. április 11.: a muhi csata)." },
+      { id: 39, topic: "Középkor", year: "1235–1270", desc: "IV. Béla király uralkodása, a „második honalapító” (várépítések, betelepítések)." },
+      { id: 40, topic: "Középkor", year: "1301", desc: "III. András halála: az Árpád-ház férfiágának kihalása." },
+      { id: 41, topic: "Középkor", year: "1308–1342", desc: "I. Károly (Károly Róbert) uralkodása: a királyi hatalom helyreállítása és gazdasági reformok (aranyforint)." },
+      { id: 42, topic: "Középkor", year: "1335", desc: "A visegrádi királytalálkozó (magyar, cseh és lengyel uralkodók kereskedelmi és politikai egyezménye)." },
+      { id: 43, topic: "Középkor", year: "1337–1453", desc: "A százéves háború Anglia és Franciaország között." },
+      { id: 44, topic: "Középkor", year: "1347–1353", desc: "A nagy pestisjárvány („fekete halál”) pusztítása Európában." },
+      { id: 45, topic: "Középkor", year: "1351", desc: "Nagy Lajos törvényei (ősiség törvénye, kilenced bevezetése, az „egy és ugyanazon nemesség” elve)." },
+      { id: 46, topic: "Középkor", year: "1387–1437", desc: "Luxemburgi Zsigmond magyar király (később német-római császár) uralkodása." },
+      { id: 47, topic: "Középkor", year: "1443–1444", desc: "Hunyadi János „hosszú hadjárata” és a várnai csata." },
+      { id: 48, topic: "Középkor", year: "1453", desc: "Konstantinápoly eleste: a Bizánci Birodalom bukása (II. Mehmed szultán hódítása)." },
+      { id: 49, topic: "Középkor", year: "1456. július 22.", desc: "A nándorfehérvári diadal: Hunyadi János győzelme az oszmán sereg felett (déli harangszó)." },
+      { id: 50, topic: "Középkor", year: "1458–1490", desc: "Hunyadi Mátyás uralkodása: központosított királyi hatalom, fekete sereg, reneszánsz udvar." },
+      { id: 51, topic: "Középkor", year: "1492", desc: "Kolumbusz Kristóf eléri Amerikát: a nagy földrajzi felfedezések és az újkor kezdete." },
+      { id: 52, topic: "Középkor", year: "1494", desc: "A tordesillasi szerződés: Spanyolország és Portugália felosztja egymás között az Újvilágot." },
+
+      // --- 3. KORA ÚJKOR (53–80) ---
+      { id: 53, topic: "Kora újkor", year: "1514", desc: "A Dózsa György-féle parasztháború Magyarországon és Werbőczy István Hármaskönyve (Tripartitum)." },
+      { id: 54, topic: "Kora újkor", year: "1517. október 31.", desc: "Luther Márton 95 tétele Wittenbergben: a reformáció kezdete." },
+      { id: 55, topic: "Kora újkor", year: "1526. augusztus 29.", desc: "A mohácsi csata: II. Lajos király halála, a középkori Magyar Királyság összeomlásának kezdete." },
+      { id: 56, topic: "Kora újkor", year: "1532", desc: "Kőszeg ostroma: Jurisics Miklós megállítja a Bécs ellen vonuló szultáni sereget." },
+      { id: 57, topic: "Kora újkor", year: "1541. augusztus 29.", desc: "Buda török kézre kerülése: Magyarország három részre szakadása." },
+      { id: 58, topic: "Kora újkor", year: "1545–1563", desc: "A tridenti zsinat: a katolikus megújulás és az ellenreformáció programjának kidolgozása." },
+      { id: 59, topic: "Kora újkor", year: "1552", desc: "Eger sikeres megvédése Dobó István vezetésével (valamint Temesvár és Drégely eleste)." },
+      { id: 60, topic: "Kora újkor", year: "1555", desc: "Az augsburgi vallásbéke: „Akié a föld, azé a vallás” (Cuius regio, eius religio) elve." },
+      { id: 61, topic: "Kora újkor", year: "1566", desc: "Szigetvár ostroma és Zrínyi Miklós kirohanása." },
+      { id: 62, topic: "Kora újkor", year: "1568", desc: "A tordai országgyűlés: Európában elsőként mondja ki a négy bevett keresztény felekezet szabadságát." },
+      { id: 63, topic: "Kora újkor", year: "1570", desc: "A speyeri szerződés: az Erdélyi Fejedelemség államjogi megalapítása (János Zsigmond)." },
+      { id: 64, topic: "Kora újkor", year: "1591–1606", desc: "A tizenöt éves háború a Habsburgok és az Oszmán Birodalom között." },
+      { id: 65, topic: "Kora újkor", year: "1604–1606", desc: "A Bocskai-szabadságharc és az 1606-os bécsi béke." },
+      { id: 66, topic: "Kora újkor", year: "1613–1629", desc: "Bethlen Gábor uralkodása: az Erdélyi Fejedelemség aranykora." },
+      { id: 67, topic: "Kora újkor", year: "1618–1648", desc: "A harmincéves háború és az azt lezáró vesztfáliai béke." },
+      { id: 68, topic: "Kora újkor", year: "1640–1649", desc: "Az angol polgári forradalom (I. Károly kivégzése, Oliver Cromwell fellépése)." },
+      { id: 69, topic: "Kora újkor", year: "1643–1715", desc: "XIV. Lajos (a Napkirály) uralkodása Franciaországban: a klasszikus abszolutizmus mintája." },
+      { id: 70, topic: "Kora újkor", year: "1664", desc: "A szentgotthárdi győzelem (Zrínyi Miklós téli hadjárata) és a vasvári béke." },
+      { id: 71, topic: "Kora újkor", year: "1683", desc: "Bécs sikertelen török ostroma: a török kiűzésének kezdete Magyarországról." },
+      { id: 72, topic: "Kora újkor", year: "1686. szeptember 2.", desc: "Buda visszafoglalása a Szent Liga seregei által 145 év török uralom után." },
+      { id: 73, topic: "Kora újkor", year: "1689", desc: "Az angol Jognyilatkozat (Bill of Rights): az alkotmányos monarchia megszületése Angliában." },
+      { id: 74, topic: "Kora újkor", year: "1699", desc: "A karlócai béke: a török kiűzése Magyarországról (a Temesköz kivételével)." },
+      { id: 75, topic: "Kora újkor", year: "1703–1711", desc: "A Rákóczi-szabadságharc (1707: az ónodi országgyűlés kimondja a Habsburg-ház trónfosztását)." },
+      { id: 76, topic: "Kora újkor", year: "1711", desc: "A szatmári béke: a Rákóczi-szabadságharc lezárása kompromisszummal." },
+      { id: 77, topic: "Kora újkor", year: "1723", desc: "A Pragmatica Sanctio elfogadása Magyarországon (a Habsburg-ház nőági örökösödése)." },
+      { id: 78, topic: "Kora újkor", year: "1740–1780", desc: "Mária Terézia uralkodása: a felvilágosult abszolutizmus kezdete (1767: Úrbéri rendelet, 1777: Ratio Educationis)." },
+      { id: 79, topic: "Kora újkor", year: "1776. július 4.", desc: "Az Amerikai Egyesült Államok Függetlenségi Nyilatkozata." },
+      { id: 80, topic: "Kora újkor", year: "1780–1790", desc: "II. József („a kalapos király”) uralkodása: türelmi rendelet, jobbágyrendelet, nyelvrendelet." },
+
+      // --- 4. ÚJKOR – 19. SZÁZAD (81–112) ---
+      { id: 81, topic: "Újkor (19. század)", year: "1789. július 14.", desc: "A Bastille ostroma: a nagy francia forradalom kitörése (Emberi és polgári jogok nyilatkozata)." },
+      { id: 82, topic: "Újkor (19. század)", year: "1804", desc: "Napóleon császárrá koronázása és a Code Civil (Polgári Törvénykönyv) kiadása." },
+      { id: 83, topic: "Újkor (19. század)", year: "1814–1815", desc: "A bécsi kongresszus: Európa újrarendezése Napóleon bukása után (Szent Szövetség)." },
+      { id: 84, topic: "Újkor (19. század)", year: "1825", desc: "A pozsonyi reformországgyűlés összehívása: Széchenyi István felajánlása az Akadémia megalapítására." },
+      { id: 85, topic: "Újkor (19. század)", year: "1830", desc: "Széchenyi István Hitel című művének megjelenése: a magyar reformkor programadó műve." },
+      { id: 86, topic: "Újkor (19. század)", year: "1844", desc: "A magyar nyelv államnyelvvé tétele Magyarországon." },
+      { id: 87, topic: "Újkor (19. század)", year: "1848. február", desc: "A Kommunista kiáltvány megjelenése (Marx és Engels), valamint a párizsi forradalom." },
+      { id: 88, topic: "Újkor (19. század)", year: "1848. március 15.", desc: "A pesti forradalom kitörése (12 pont, Nemzeti dal)." },
+      { id: 89, topic: "Újkor (19. század)", year: "1848. április 11.", desc: "Az áprilisi törvények szentesítése: a polgári átalakulás és a felelős kormány (Batthyány Lajos) létrejötte." },
+      { id: 90, topic: "Újkor (19. század)", year: "1848. szeptember 29.", desc: "A pákozdi csata: a honvédsereg visszaveri Jellasics horvát bán támadását." },
+      { id: 91, topic: "Újkor (19. század)", year: "1849. április 14.", desc: "A Függetlenségi Nyilatkozat elfogadása Debrecenben (a Habsburg-ház trónfosztása, Kossuth kormányzó-elnök)." },
+      { id: 92, topic: "Újkor (19. század)", year: "1849. augusztus 13.", desc: "A világosi fegyverletétel: Görgei Artúr leteszi a fegyvert az orosz sereg előtt." },
+      { id: 93, topic: "Újkor (19. század)", year: "1849. október 6.", desc: "Az aradi vértanúk és Batthyány Lajos kivégzése: a Haynau-féle megtorlás." },
+      { id: 94, topic: "Újkor (19. század)", year: "1861–1865", desc: "Az amerikai polgárháború (Lincoln elnök, a rabszolgaság eltörlése)." },
+      { id: 95, topic: "Újkor (19. század)", year: "1866", desc: "A königgrätzi csata: Poroszország legyőzi Ausztriát, ami megnyitja az utat a kiegyezés felé." },
+      { id: 96, topic: "Újkor (19. század)", year: "1867", desc: "Az osztrák–magyar kiegyezés (Deák Ferenc): az Osztrák–Magyar Monarchia létrejötte, Andrássy Gyula miniszterelnök." },
+      { id: 97, topic: "Újkor (19. század)", year: "1868", desc: "A magyar–horvát kiegyezés, a nemzetiségi törvény és az Eötvös-féle népiskolai törvény." },
+      { id: 98, topic: "Újkor (19. század)", year: "1871", desc: "Az egységes Német Császárság (és az egyesített Olasz Királyság) létrejötte." },
+      { id: 99, topic: "Újkor (19. század)", year: "1873", desc: "Pest, Buda és Óbuda egyesítése: Budapest világvárossá fejlődésének kezdete." },
+      { id: 100, topic: "Újkor (19. század)", year: "1875–1890", desc: "Tisza Kálmán miniszterelnöksége: a dualizmus korának gazdasági és politikai stabilizációja." },
+      { id: 101, topic: "Újkor (19. század)", year: "1879", desc: "A kettős szövetség megkötése Németország és az Osztrák–Magyar Monarchia között." },
+      { id: 102, topic: "Újkor (19. század)", year: "1882", desc: "A hármas szövetség megalakulása (Németország, Osztrák–Magyar Monarchia, Olaszország)." },
+      { id: 103, topic: "Újkor (19. század)", year: "1896", desc: "A millenniumi ünnepségek a honfoglalás ezredik évfordulóján." },
+      { id: 104, topic: "Újkor (19. század)", year: "1907", desc: "A hármas antant kialakulása (Nagy-Britannia, Franciaország, Oroszország)." },
+      { id: 105, topic: "Újkor (19. század)", year: "1914. június 28.", desc: "A szarajevói merénylet: Ferenc Ferdinánd trónörökös meggyilkolása." },
+      { id: 106, topic: "Újkor (19. század)", year: "1914. július 28.", desc: "Az Osztrák–Magyar Monarchia hadüzenete Szerbiának: az első világháború kitörése." },
+      { id: 107, topic: "Újkor (19. század)", year: "1916", desc: "A verduni és a somme-i csata (anyagcsaták), valamint IV. Károly magyar királlyá koronázása." },
+      { id: 108, topic: "Újkor (19. század)", year: "1917", desc: "Az USA hadba lépése, valamint a két oroszországi forradalom (februári polgári, novemberi bolsevik hatalomátvétel)." },
+      { id: 109, topic: "Újkor (19. század)", year: "1918. október 31.", desc: "Az őszirózsás forradalom győzelme Budapesten: Károlyi Mihály kormánya." },
+      { id: 110, topic: "Újkor (19. század)", year: "1918. november 11.", desc: "A compiègne-i fegyverszünet: az első világháború vége (november 16.: a Magyar Népköztársaság kikiáltása)." },
+      { id: 111, topic: "Újkor (19. század)", year: "1919. március 21. – augusztus 1.", desc: "A Magyarországi Tanácsköztársaság (Kun Béla kommunista diktatúrája)." },
+      { id: 112, topic: "Újkor (19. század)", year: "1920. március 1.", desc: "Horthy Miklós kormányzóvá választása: a két világháború közötti korszak kezdete." },
+
+      // --- 5. JELENKOR – 20–21. SZÁZAD (113–150) ---
+      { id: 113, topic: "Jelenkor (20–21. század)", year: "1920. június 4.", desc: "A trianoni békediktátum aláírása: Magyarország elveszíti területének kétharmadát." },
+      { id: 114, topic: "Jelenkor (20–21. század)", year: "1921–1931", desc: "Bethlen István miniszterelnöksége: a bethleni konszolidáció (1927: a pengő bevezetése)." },
+      { id: 115, topic: "Jelenkor (20–21. század)", year: "1922", desc: "Mussolini hatalomra jutása Olaszországban, valamint a Szovjetunió megalakulása." },
+      { id: 116, topic: "Jelenkor (20–21. század)", year: "1929. október 24.", desc: "A New York-i tőzsdekrach („fekete csütörtök”): a nagy gazdasági világválság kezdete." },
+      { id: 117, topic: "Jelenkor (20–21. század)", year: "1933", desc: "Adolf Hitler német kancellárrá kinevezése (a nemzetiszocialista diktatúra kiépítése) és Roosevelt New Deal programja." },
+      { id: 118, topic: "Jelenkor (20–21. század)", year: "1938. szeptember", desc: "A müncheni egyezmény (a Szudétavidék Németországhoz csatolása) és a zsidótörvények kezdete Magyarországon." },
+      { id: 119, topic: "Jelenkor (20–21. század)", year: "1938. november 2.", desc: "Az első bécsi döntés: a Felvidék magyarlakta déli sávjának visszacsatolása." },
+      { id: 120, topic: "Jelenkor (20–21. század)", year: "1939. augusztus 23.", desc: "A Molotov–Ribbentrop-paktum: a német–szovjet megnemtámadási szerződés." },
+      { id: 121, topic: "Jelenkor (20–21. század)", year: "1939. szeptember 1.", desc: "Németország megtámadja Lengyelországot: a második világháború kitörése." },
+      { id: 122, topic: "Jelenkor (20–21. század)", year: "1940. augusztus 30.", desc: "A második bécsi döntés: Észak-Erdély és a Székelyföld visszacsatolása." },
+      { id: 123, topic: "Jelenkor (20–21. század)", year: "1941. június 22.", desc: "A Barbarossa-hadművelet: Németország megtámadja a Szovjetuniót (június 27.: Magyarország hadba lép)." },
+      { id: 124, topic: "Jelenkor (20–21. század)", year: "1941. december 7.", desc: "Japán támadása Pearl Harbor ellen: az Amerikai Egyesült Államok belép a második világháborúba." },
+      { id: 125, topic: "Jelenkor (20–21. század)", year: "1942–1943 telén", desc: "A sztálingrádi csata (fordulópont a keleti fronton) és a doni katasztrófa (1943. január)." },
+      { id: 126, topic: "Jelenkor (20–21. század)", year: "1944. március 19.", desc: "Magyarország német megszállása (majd a vidéki zsidóság deportálása Auschwitzba)." },
+      { id: 127, topic: "Jelenkor (20–21. század)", year: "1944. június 6.", desc: "A normandiai partraszállás (Overlord-hadművelet): a második front megnyitása Nyugat-Európában." },
+      { id: 128, topic: "Jelenkor (20–21. század)", year: "1944. október 15.", desc: "Horthy Miklós sikertelen kiugrási kísérlete és a nyilas hatalomátvétel (Szálasi Ferenc)." },
+      { id: 129, topic: "Jelenkor (20–21. század)", year: "1945. május 8.", desc: "Németország feltétel nélküli kapitulációja Európában (május 9.: szovjet győzelem napja)." },
+      { id: 130, topic: "Jelenkor (20–21. század)", year: "1945. augusztus 6. és 9.", desc: "Atombombák ledobása Hirosimára és Nagaszakira (szeptember 2.: Japán kapitulációja, a II. vh. vége)." },
+      { id: 131, topic: "Jelenkor (20–21. század)", year: "1946", desc: "A Magyar Köztársaság kikiáltása (február 1.) és a forint bevezetése a hiperinfláció megállítására (augusztus 1.)." },
+      { id: 132, topic: "Jelenkor (20–21. század)", year: "1947. február 10.", desc: "A párizsi békeszerződés aláírása: a trianoni határok visszaállítása (és a pozsonyi hídfő elvesztése)." },
+      { id: 133, topic: "Jelenkor (20–21. század)", year: "1948–1949", desc: "A kommunista fordulat éve Magyarországon: egypártrendszer, államosítások és a sztálinista alkotmány (1949)." },
+      { id: 134, topic: "Jelenkor (20–21. század)", year: "1949", desc: "A NATO megalakulása, a két német állam (NSZK és NDK) létrejötte, valamint a Kínai Népköztársaság kikiáltása." },
+      { id: 135, topic: "Jelenkor (20–21. század)", year: "1953. március 5.", desc: "Sztálin halála és Nagy Imre első miniszterelnökségének kezdete." },
+      { id: 136, topic: "Jelenkor (20–21. század)", year: "1955", desc: "Az osztrák államszerződés (a szovjet csapatok kivonulása Ausztriából) és a Varsói Szerződés megalakulása." },
+      { id: 137, topic: "Jelenkor (20–21. század)", year: "1956. október 23.", desc: "Az 1956-os magyar forradalom és szabadságharc kitörése." },
+      { id: 138, topic: "Jelenkor (20–21. század)", year: "1956. november 4.", desc: "A szovjet hadsereg támadása a forradalom leverésére: a Kádár-korszak kezdete." },
+      { id: 139, topic: "Jelenkor (20–21. század)", year: "1957. március 25.", desc: "A római szerződés aláírása: az Európai Gazdasági Közösség (EGK), az Európai Unió elődjének megalapítása." },
+      { id: 140, topic: "Jelenkor (20–21. század)", year: "1958. június 16.", desc: "Nagy Imre és mártírtársainak kivégzése." },
+      { id: 141, topic: "Jelenkor (20–21. század)", year: "1961", desc: "A berlini fal felépítése (augusztus) és Jurij Gagarin első űrrepülése (április)." },
+      { id: 142, topic: "Jelenkor (20–21. század)", year: "1962. október", desc: "A kubai rakétaválság: a hidegháború legveszélyesebb pillanata." },
+      { id: 143, topic: "Jelenkor (20–21. század)", year: "1968", desc: "Az új gazdasági mechanizmus bevezetése Magyarországon és a prágai tavasz leverése Csehszlovákiában." },
+      { id: 144, topic: "Jelenkor (20–21. század)", year: "1975", desc: "A helsinki záróokmány aláírása: az enyhülés csúcspontja a hidegháborúban." },
+      { id: 145, topic: "Jelenkor (20–21. század)", year: "1989. június 16.", desc: "Nagy Imre és társai ünnepélyes újratemetése Budapesten (valamint az Ellenzéki Kerekasztal tárgyalásai)." },
+      { id: 146, topic: "Jelenkor (20–21. század)", year: "1989. október 23.", desc: "A harmadik Magyar Köztársaság kikiáltása (november 9.: a berlini fal leomlása)." },
+      { id: 147, topic: "Jelenkor (20–21. század)", year: "1990. tavasz", desc: "Az első szabad, többpárti országgyűlési választások a rendszerváltás után (Antall József kormánya)." },
+      { id: 148, topic: "Jelenkor (20–21. század)", year: "1991", desc: "A szovjet csapatok kivonulása Magyarországról, a Varsói Szerződés megszűnése és a Szovjetunió felbomlása." },
+      { id: 149, topic: "Jelenkor (20–21. század)", year: "1999. március 12.", desc: "Magyarország csatlakozása a NATO-hoz (Csehországgal és Lengyelországgal együtt)." },
+      { id: 150, topic: "Jelenkor (20–21. század)", year: "2004. május 1.", desc: "Magyarország csatlakozása az Európai Unióhoz." }
+    ];
+
+    const DAY_MS = 24 * 60 * 60 * 1000;
+
+    let studentName = "";
+    // progress: { [cardId]: { due: timestampMs, interval: days, reps: number } }
+    let progress = {};
+    let sessionQueue = [];
+    let currentIndex = 0;
+    let isFlipped = false;
+    let isFreePractice = false;
+
+    function getStartOfToday() {
+      const d = new Date();
+      d.setHours(0, 0, 0, 0);
+      return d.getTime();
+    }
+
+    function formatDateHu(ts) {
+      if (!ts) return "Még nem tanult";
+      const today = getStartOfToday();
+      const diffDays = Math.round((ts - today) / DAY_MS);
+      if (diffDays <= 0) return "Ma esedékes";
+      if (diffDays === 1) return "Holnap (1 nap múlva)";
+      return `${new Date(ts).toLocaleDateString("hu-HU")} (${diffDays} nap múlva)`;
+    }
+
+    async function loadStudentProgress() {
+      const input = document.getElementById("student-name").value.trim();
+      if (!input) {
+        document.getElementById("login-error").classList.remove("hidden");
+        return;
+      }
+      document.getElementById("login-error").classList.add("hidden");
+      studentName = input;
+
+      const btn = document.getElementById("login-btn");
+      btn.disabled = true;
+      btn.textContent = "⏳ Korábbi eredmények betöltése...";
+
+      const statusBar = document.getElementById("cloud-status-bar");
+
+      if (!GOOGLE_SCRIPT_URL) {
+        // Tartalék helyi mentés, ha még nincs megadva URL
+        const saved = localStorage.getItem("srs_hist_" + studentName.toLowerCase());
+        progress = saved ? JSON.parse(saved) : {};
+        statusBar.className = "rounded-xl px-4 py-3 border text-xs md:text-sm font-medium bg-amber-950/60 border-amber-700 text-amber-200";
+        statusBar.innerHTML = "ℹ️ <strong>Helyi böngészős mentés aktív:</strong> Nincs megadva Google Táblázat link a kódban, így a haladásod ezen az eszközön tárolódik.";
+      } else {
+        try {
+          const url = `${GOOGLE_SCRIPT_URL}?name=${encodeURIComponent(studentName)}`;
+          const res = await fetch(url);
+          const data = await res.json();
+          if (data.status === "found") {
+            progress = data.progress || {};
+            statusBar.className = "rounded-xl px-4 py-3 border text-xs md:text-sm font-medium bg-emerald-950/60 border-emerald-700 text-emerald-200";
+            statusBar.innerHTML = `✅ <strong>Üdv újra, ${studentName}!</strong> Sikeresen betöltöttük a korábbi haladásodat a felhőből.`;
+          } else {
+            progress = {};
+            statusBar.className = "rounded-xl px-4 py-3 border text-xs md:text-sm font-medium bg-sky-950/60 border-sky-700 text-sky-200";
+            statusBar.innerHTML = `👋 <strong>Üdv, ${studentName}!</strong> Új tanulói profil indult – a válaszaidat automatikusan mentjük a Google Táblázatba.`;
+          }
+        } catch (err) {
+          const saved = localStorage.getItem("srs_hist_" + studentName.toLowerCase());
+          progress = saved ? JSON.parse(saved) : {};
+          statusBar.className = "rounded-xl px-4 py-3 border text-xs md:text-sm font-medium bg-amber-950/60 border-amber-700 text-amber-200";
+          statusBar.innerHTML = "⚠️ A felhőből most nem sikerült a betöltés, a helyi mentésről folytatjuk.";
+        }
+      }
+
+      document.getElementById("login-section").classList.add("hidden");
+      document.getElementById("dashboard-section").classList.remove("hidden");
+      document.getElementById("user-badge").classList.remove("hidden");
+      document.getElementById("header-user-name").textContent = studentName;
+
+      refreshDashboard();
+    }
+
+    function getFilteredCards() {
+      const topic = document.getElementById("topic-select").value;
+      if (topic === "ALL") return CARDS_DATA;
+      return CARDS_DATA.filter(c => c.topic === topic);
+    }
+
+    function refreshDashboard() {
+      const today = getStartOfToday();
+      const filtered = getFilteredCards();
+      const newLimit = parseInt(document.getElementById("new-limit-select").value, 10);
+
+      let dueCount = 0;
+      let unseenCount = 0;
+      let learningCount = 0;
+      let masteredCount = 0;
+
+      CARDS_DATA.forEach(c => {
+        const p = progress[c.id];
+        if (!p) {
+          unseenCount++;
+        } else {
+          if (p.due <= today) dueCount++;
+          if (p.interval >= 30) masteredCount++;
+          else learningCount++;
+        }
+      });
+
+      document.getElementById("stat-due").textContent = dueCount;
+      document.getElementById("stat-unseen").textContent = unseenCount;
+      document.getElementById("stat-learning").textContent = learningCount;
+      document.getElementById("stat-mastered").textContent = masteredCount;
+
+      // Napi adag méretének kiszámítása a kiválasztott szűrőre
+      const dueInFilter = filtered.filter(c => progress[c.id] && progress[c.id].due <= today);
+      const unseenInFilter = filtered.filter(c => !progress[c.id]);
+      const plannedCount = dueInFilter.length + Math.min(newLimit, unseenInFilter.length);
+
+      const startBtn = document.getElementById("start-session-btn");
+      document.getElementById("session-count-label").textContent = plannedCount;
+      startBtn.disabled = plannedCount === 0;
+      if (plannedCount === 0) {
+        startBtn.classList.add("opacity-50", "cursor-not-allowed");
+      } else {
+        startBtn.classList.remove("opacity-50", "cursor-not-allowed");
+      }
+
+      // Összes kártya táblázata
+      document.getElementById("all-cards-table").innerHTML = filtered.map(c => {
+        const p = progress[c.id];
+        let badge = `<span class="text-slate-500">Új</span>`;
+        if (p) {
+          if (p.due <= today) {
+            badge = `<span class="text-amber-400 font-bold">Ma esedékes</span>`;
+          } else if (p.interval >= 30) {
+            badge = `<span class="text-emerald-400 font-bold">${formatDateHu(p.due)}</span>`;
+          } else {
+            badge = `<span class="text-sky-300">${formatDateHu(p.due)}</span>`;
+          }
+        }
+        return `
+          <div class="flex items-center justify-between gap-2 bg-slate-900/90 px-3 py-2 rounded-lg border border-slate-800">
+            <div class="truncate">
+              <span class="font-bold text-amber-300 mr-2">${c.year}</span>
+              <span class="text-slate-300">${c.desc}</span>
+            </div>
+            <span class="shrink-0">${badge}</span>
+          </div>
+        `;
+      }).join("");
+    }
+
+    function startStudySession(freeMode) {
+      isFreePractice = freeMode;
+      const today = getStartOfToday();
+      const filtered = getFilteredCards();
+
+      if (freeMode) {
+        // Véletlenszerű 15 kártya gyakorlása
+        const shuffled = [...filtered].sort(() => Math.random() - 0.5);
+        sessionQueue = shuffled.slice(0, 15);
+      } else {
+        const newLimit = parseInt(document.getElementById("new-limit-select").value, 10);
+        const dueCards = filtered.filter(c => progress[c.id] && progress[c.id].due <= today);
+        const unseenCards = filtered.filter(c => !progress[c.id]).slice(0, newLimit);
+        sessionQueue = [...dueCards, ...unseenCards];
+      }
+
+      if (sessionQueue.length === 0) return;
+
+      currentIndex = 0;
+      document.getElementById("dashboard-section").classList.add("hidden");
+      document.getElementById("study-section").classList.remove("hidden");
+      renderCurrentCard();
+    }
+
+    function exitSession() {
+      document.getElementById("study-section").classList.add("hidden");
+      document.getElementById("dashboard-section").classList.remove("hidden");
+      refreshDashboard();
+    }
+
+    function renderCurrentCard() {
+      const card = sessionQueue[currentIndex];
+      const total = sessionQueue.length;
+      const p = progress[card.id];
+
+      isFlipped = false;
+      document.getElementById("card-inner").classList.remove("is-flipped");
+      document.getElementById("flip-prompt-box").classList.remove("hidden");
+      document.getElementById("rating-buttons-box").classList.add("hidden");
+
+      document.getElementById("study-progress-text").textContent = `${currentIndex + 1} / ${total} kártya`;
+      document.getElementById("study-progress-bar").style.width = `${(currentIndex / total) * 100}%`;
+
+      document.getElementById("card-topic-front").textContent = card.topic;
+      document.getElementById("card-topic-back").textContent = card.topic;
+      document.getElementById("card-year").textContent = card.year;
+      document.getElementById("card-year-small").textContent = card.year;
+      document.getElementById("card-desc").textContent = card.desc;
+
+      document.getElementById("card-status-front").textContent = p
+        ? `Ismételve: ${p.reps}×`
+        : "Új kártya";
+
+      // Dinamikus felirat a "3 · Jó volt" gombra
+      const nextGoodDays = !p ? 7 : Math.min(25, Math.round(p.interval * 2));
+      document.getElementById("btn3-hint").textContent = `${nextGoodDays} nap múlva`;
+    }
+
+    function flipCard() {
+      if (isFlipped) return;
+      isFlipped = true;
+      document.getElementById("card-inner").classList.add("is-flipped");
+      document.getElementById("flip-prompt-box").classList.add("hidden");
+      document.getElementById("rating-buttons-box").classList.remove("hidden");
+    }
+
+    async function rateCard(rating) {
+      const card = sessionQueue[currentIndex];
+      const today = getStartOfToday();
+      const prev = progress[card.id] || { interval: 0, reps: 0, due: today };
+
+      let nextInterval = 1;
+      let nextReps = prev.reps + 1;
+
+      if (rating === 1) {
+        // Nem tudtam -> másnap újra (1 nap)
+        nextInterval = 1;
+        nextReps = 0;
+      } else if (rating === 2) {
+        // Nehezen ment -> 3 nap múlva
+        nextInterval = 3;
+      } else if (rating === 3) {
+        // Jó volt -> elsőre 7 nap, utána duplázódik (max. 25 nap)
+        nextInterval = prev.interval < 7 ? 7 : Math.min(25, Math.round(prev.interval * 2));
+      } else if (rating === 4) {
+        // Rögtön tudtam -> 30 nap (1 hónap) múlva
+        nextInterval = prev.interval >= 30 ? 45 : 30;
+      }
+
+      progress[card.id] = {
+        due: today + nextInterval * DAY_MS,
+        interval: nextInterval,
+        reps: nextReps
+      };
+
+      // Helyi mentés biztonsági másolatként
+      localStorage.setItem("srs_hist_" + studentName.toLowerCase(), JSON.stringify(progress));
+
+      // Ha „Nem tudtam”-ot nyomott, a tanulási alkalom végén még egyszer visszakapja gyakorlásra
+      if (rating === 1) {
+        sessionQueue.push(card);
+      }
+
+      currentIndex++;
+      if (currentIndex < sessionQueue.length) {
+        renderCurrentCard();
+      } else {
+        // Napi adag befejezése és mentés a Google Táblázatba
+        document.getElementById("study-progress-bar").style.width = "100%";
+        await saveProgressToCloud();
+        exitSession();
+      }
+    }
+
+    async function saveProgressToCloud() {
+      if (!GOOGLE_SCRIPT_URL) return;
+
+      const entries = Object.values(progress);
+      const stats = {
+        learned: entries.filter(p => p.interval >= 3).length,
+        mastered: entries.filter(p => p.interval >= 30).length,
+        totalReviews: entries.reduce((sum, p) => sum + (p.reps || 0), 0)
+      };
+
+      try {
+        await fetch(GOOGLE_SCRIPT_URL, {
+          method: "POST",
+          mode: "no-cors",
+          headers: { "Content-Type": "text/plain;charset=utf-8" },
+          body: JSON.stringify({
+            name: studentName,
+            progress,
+            stats
+          })
+        });
+
+        const statusBar = document.getElementById("cloud-status-bar");
+        statusBar.className = "rounded-xl px-4 py-3 border text-xs md:text-sm font-medium bg-emerald-950/60 border-emerald-700 text-emerald-200";
+        statusBar.innerHTML = "✅ <strong>Haladás elmentve a Google Táblázatba!</strong> Holnap ugyanitt folytathatod.";
+      } catch (err) {
+        // Helyi tárolóban már elmentve
+      }
+    }
+
+    // Billentyűparancsok: Szóköz = megfordítás, 1-4 = értékelés
+    document.addEventListener("keydown", (e) => {
+      if (document.getElementById("study-section").classList.contains("hidden")) return;
+      if (e.code === "Space") {
+        e.preventDefault();
+        flipCard();
+      } else if (isFlipped && ["1", "2", "3", "4"].includes(e.key)) {
+        e.preventDefault();
+        rateCard(parseInt(e.key, 10));
+      }
+    });
+  </script>
+</body>
+</html>
+
+```
